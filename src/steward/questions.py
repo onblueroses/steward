@@ -1,8 +1,7 @@
 """Questions to the operator: a ready decision with options, stored in SQLite.
 
 One row for each question. It stays after the answer. An atomic update accepts one answer
-while the question is open, and refuses every later one. The answer becomes an inbox event,
-so it wakes the agent and is offered again after a restart until the agent marks it done.
+while the question is open. The answer becomes an inbox event for the duty that asked.
 """
 
 from __future__ import annotations
@@ -10,6 +9,8 @@ from __future__ import annotations
 import json
 import sqlite3
 from pathlib import Path
+
+from . import store
 
 SCHEMA = """
 create table if not exists questions (
@@ -23,7 +24,8 @@ create table if not exists questions (
   answer text,
   answered_by text,
   asked_at real not null,
-  answered_at real
+  answered_at real,
+  duty text not null default 'new-issue'
 )
 """
 
@@ -35,26 +37,33 @@ class QuestionError(Exception):
 class Questions:
     def __init__(self, path: Path):
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self.db = sqlite3.connect(path, isolation_level=None)
         self.db.row_factory = sqlite3.Row
         self.db.execute(SCHEMA)
+        if "duty" not in {r["name"] for r in self.db.execute("pragma table_info(questions)")}:
+            self.db.execute("alter table questions add column duty text not null default 'new-issue'")
 
     def ask(self, event_id: str, question: str, context: str, options: list[str],
-            recommended: str, now: float) -> str:
+            recommended: str, now: float, duty: str) -> str:
         if len(options) < 2 or len(set(options)) != len(options):
             raise QuestionError("give two or more different options")
         if recommended not in options:
             raise QuestionError("the recommended option must be one of the options")
         if not question.strip() or not context.strip():
             raise QuestionError("a question needs its text and its context")
-        number = self.db.execute("select count(*) from questions").fetchone()[0] + 1
-        qid = f"q-{number}"
-        self.db.execute(
-            "insert into questions (id, event_id, question, context, options, recommended,"
-            " status, asked_at) values (?, ?, ?, ?, ?, ?, 'open', ?)",
-            (qid, event_id, question, context, json.dumps(options), recommended, now),
-        )
-        return qid
+        with store.lock(self.path.with_suffix(".lock")):
+            existing = self.db.execute("select id from questions where event_id = ?", (event_id,)).fetchone()
+            if existing:
+                return existing["id"]
+            number = self.db.execute("select count(*) from questions").fetchone()[0] + 1
+            qid = f"q-{number}"
+            self.db.execute(
+                "insert into questions (id, event_id, question, context, options, recommended,"
+                " status, asked_at, duty) values (?, ?, ?, ?, ?, ?, 'open', ?, ?)",
+                (qid, event_id, question, context, json.dumps(options), recommended, now, duty),
+            )
+            return qid
 
     def answer(self, qid: str, option: str, by: str, now: float) -> None:
         row = self.get(qid)

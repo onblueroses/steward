@@ -14,12 +14,12 @@ import time
 from pathlib import Path
 
 from . import liveness, signing, store
-from .config import ConfigError
+from .config import ConfigError, load
 from .journal import WriteFailed
-from .memory import SearchError
+from .record import SearchError
 from .models import ModelError, OpenAIModel, ScriptedModel
 from .questions import QuestionError
-from .steward import IdentityError, Steward
+from .steward import IdentityError, Paths, Steward
 from .tools import ToolFailure, undo_write
 from .tracker import TrackerError
 from .triage import DemoModel
@@ -43,16 +43,14 @@ def _steward(args) -> Steward:
 
 
 def _print_pass(steward, report) -> int:
-    print(f"turns: {report.turns}, events done: {len(report.handled)}")
+    print(f"gate calls: {report.gate_calls}, duty runs: {report.runs}, events settled: {len(report.handled)}")
     done = set(report.handled)
     for row in store.read(steward.paths.outcomes).rows:
         o = row.get("outcome", {})
         if o.get("event_id") in done:
             print(f"  {o['event_id']} [{o['status']}] {o['outcome']}")
-    for eid, due in report.waiting:
-        print(f"waiting: {eid} until {time.strftime('%H:%M:%S', time.localtime(due))}")
-    for eid in report.deferred:
-        print(f"deferred: {eid} (offered in the next turn)")
+    for eid in report.busy:
+        print(f"queued for the next pass: {eid}")
     for f in report.failures:
         print(f"FAILURE: {f}")
     return OK if report.ok else FAILED
@@ -67,6 +65,8 @@ def cmd_init(args) -> int:
         print("init needs the example folder of a source checkout")
         return REFUSED
     shutil.copytree(EXAMPLE, target, ignore=shutil.ignore_patterns("recording.jsonl"))
+    with (target / "steward.toml").open("a", encoding="utf-8") as f:
+        f.write(f"\n[identity]\noperator_uids = [{os.getuid()}]\n")
     print(f"steward created in {target}. Next: steward --root {target} run")
     return OK
 
@@ -76,7 +76,7 @@ def cmd_run(args) -> int:
         from .rehearse import rehearse
         result = rehearse(Path(args.root), Path(args.replay), make_model(args.model))
         print(json.dumps(result, indent=2))
-        return OK if not result["failures"] else FAILED
+        return OK if not (result["failures"] or result["missed_changes"]) else FAILED
     steward = _steward(args)
     return _print_pass(steward, steward.run())
 
@@ -94,7 +94,7 @@ def cmd_questions(args) -> int:
 
 def cmd_answer(args) -> int:
     event = _steward(args).answer(args.qid, args.option, os.getuid())
-    print(f"answer stored. Event {event.id} wakes the steward at its next run.")
+    print(f"answer stored. Event {event.id} opens the waiting duty on the next pass.")
     return OK
 
 
@@ -105,9 +105,9 @@ def cmd_tell(args) -> int:
 
 
 def cmd_verify(args) -> int:
-    s = _steward(args)
-    code, lines = signing.verify_log(s.paths.outcomes, s.paths.key)
-    rcode, rlines = signing.verify_log(s.paths.reports, s.paths.key, "report") if s.paths.reports.exists() else (0, [])
+    paths = Paths(load(Path(args.root) / "steward.toml").state_dir)
+    code, lines = signing.verify_log(paths.outcomes, paths.key)
+    rcode, rlines = signing.verify_log(paths.reports, paths.key, "report") if paths.reports.exists() else (0, [])
     for line in lines + rlines:
         print(line)
     return max(code, rcode, key=lambda c: {0: 0, 10: 1, 3: 2}[c])
@@ -128,9 +128,8 @@ def cmd_undo(args) -> int:
 
 def cmd_status(args) -> int:
     s = _steward(args)
-    plan = s.gate.plan(s.inbox.pending(), time.time())
-    print(f"pending events: {len(plan.wake) + len(plan.waiting) + len(plan.deferred)}"
-          f" (wake now {len(plan.wake)}, waiting {len(plan.waiting)}, deferred {len(plan.deferred)})")
+    print(f"pending events: {len(s.inbox.pending())}")
+    print(f"active waits: {len(s.tables.waits())}")
     for j in s.journal.open_entries():
         print(f"open write {j['id']}: {j['kind']} on {j['target']}, outcome unknown")
     print(f"open questions: {len(s.questions.all('open'))}")
@@ -138,21 +137,32 @@ def cmd_status(args) -> int:
     return OK
 
 
+def cmd_next_due(args) -> int:
+    waits = _steward(args).tables.waits()
+    if waits:
+        print(waits[0]["look_again_at"])
+    return OK
+
+
+def cmd_usage(args) -> int:
+    print(json.dumps(_steward(args).record.usage(), indent=2))
+    return OK
+
+
 def cmd_liveness(args) -> int:
-    from .config import load
     code, lines = liveness.check(load(Path(args.root) / "steward.toml"), time.time())
     print("\n".join(lines))
     return code
 
 
 def cmd_demo(args) -> int:
-    """The five-minute demo in one command: init, run, answer, run, verify."""
+    """The example in one command: init, run, answer, run, verify."""
     folder = Path(args.dir)
     steps = [
         ("init", ["init", str(folder)]),
         ("first pass", ["--root", str(folder), "run"]),
         ("questions", ["--root", str(folder), "questions"]),
-        ("answer q-1", ["--root", str(folder), "answer", "q-1", "question"]),
+        ("answer q-1", ["--root", str(folder), "answer", "q-1", "keep-internal"]),
         ("second pass", ["--root", str(folder), "run"]),
         ("verify outcomes", ["--root", str(folder), "verify"]),
         ("status", ["--root", str(folder), "status"]),
@@ -166,14 +176,14 @@ def cmd_demo(args) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="steward", description="A persistent owner agent for one domain.")
-    p.add_argument("--root", default=".", help="folder with steward.toml, POST.md and STANDING.md")
+    p = argparse.ArgumentParser(prog="steward", description="Fresh duty runs for one domain.")
+    p.add_argument("--root", default=".", help="folder with steward.toml, PREAMBLE.md and duties/")
     p.add_argument("--model", default="demo", help="demo (default), openai, or script:FILE")
     sub = p.add_subparsers(dest="command", required=True)
     sp = sub.add_parser("init", help="copy the example steward into a new folder")
     sp.add_argument("dir")
     sp.set_defaults(fn=cmd_init)
-    sp = sub.add_parser("run", help="one pass: collect events, wake, run turns")
+    sp = sub.add_parser("run", help="route one inbox snapshot and run its duties")
     sp.add_argument("--dry-run", action="store_true", help="journal writes but do not send them")
     sp.add_argument("--replay", metavar="FILE", help="rehearse on recorded events, writes in dry-run")
     sp.set_defaults(fn=cmd_run)
@@ -193,8 +203,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("journal_id")
     sp.set_defaults(fn=cmd_undo)
     sub.add_parser("status", help="pending events, open writes, open questions").set_defaults(fn=cmd_status)
+    sub.add_parser("next-due", help="print the earliest wait time as Unix seconds").set_defaults(fn=cmd_next_due)
+    sub.add_parser("usage", help="report model calls and usage by duty").set_defaults(fn=cmd_usage)
     sub.add_parser("liveness", help="outside check of the last pass").set_defaults(fn=cmd_liveness)
-    sp = sub.add_parser("demo", help="run the five-minute demo in a new folder")
+    sp = sub.add_parser("demo", help="run the offline demo in a new folder")
     sp.add_argument("dir")
     sp.set_defaults(fn=cmd_demo)
     return p

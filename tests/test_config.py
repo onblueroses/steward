@@ -5,7 +5,7 @@ import tomllib
 import pytest
 
 from conftest import EXAMPLE
-from steward.config import LIMIT_KINDS, NOT_LIMITS, ConfigError, load
+from steward.config import NOT_LIMITS, ConfigError, load
 
 
 def numbers(node, path=()):
@@ -23,26 +23,10 @@ def numbers(node, path=()):
 
 def test_every_limit_in_the_example_config_has_a_source():
     raw = tomllib.loads((EXAMPLE / "steward.toml").read_text())
-    assert raw["limits"], "the example has limits to check"
-    for name, entry in raw["limits"].items():
-        assert set(entry) >= {"value", "kind", "source"}, name
-        assert entry["kind"] in LIMIT_KINDS, name
-        assert entry["source"].strip(), name
+    assert raw.get("limits", {}) == {}
     for path in numbers(raw):
-        assert path[0] == "limits" or path[:2] in NOT_LIMITS, f"number outside [limits]: {path}"
-
-
-def test_exactly_one_guard_and_it_is_named_as_a_guard():
-    raw = tomllib.loads((EXAMPLE / "steward.toml").read_text())
-    guards = [n for n, e in raw["limits"].items() if e["kind"] == "guard"]
-    assert guards == ["tool_call_fuse"]
-    assert "not a pace" in raw["limits"]["tool_call_fuse"]["source"]
-
-
-def test_the_example_config_loads():
-    config = load(EXAMPLE / "steward.toml")
-    assert config.limit("tool_call_fuse") > 0
-    assert config.limit("no_such_limit") is None
+        assert path[0] == "limits" or path[:2] in NOT_LIMITS
+    assert load(EXAMPLE / "steward.toml").limits == {}
 
 
 def write(tmp_path, text):
@@ -66,11 +50,22 @@ def test_a_limit_with_an_unknown_kind_is_refused(tmp_path):
         load(write(tmp_path, '[limits.x]\nvalue = 3\nkind = "cautious default"\nsource = "felt right"\n'))
 
 
-def test_a_wake_delay_must_name_a_limit(tmp_path):
-    with pytest.raises(ConfigError, match="not in"):
-        load(write(tmp_path, '[[wake]]\nmatch = {}\naction = "wake_after"\nafter_limit = "missing"\n'))
+def test_legacy_wake_rules_are_refused(tmp_path):
+    with pytest.raises(ConfigError, match="replace"):
+        load(write(tmp_path, '[[wake]]\naction = "wake"\n'))
+
+
+@pytest.mark.parametrize("value", ["inf", "-3", "nan", "true"])
+def test_a_limit_needs_a_finite_nonnegative_number(tmp_path, value):
+    with pytest.raises(ConfigError):
+        load(write(tmp_path, f'[limits.x]\nvalue = {value}\nkind = "system"\nsource = "API"\n'))
 
 
 def test_a_config_with_a_sourced_limit_loads(tmp_path):
     config = load(write(tmp_path, '[limits.x]\nvalue = 3\nkind = "system"\nsource = "the API documents 3"\n'))
     assert config.limit("x") == 3
+
+
+def test_legacy_live_tracker_configuration_is_refused(tmp_path):
+    with pytest.raises(ConfigError, match="Disable"):
+        load(write(tmp_path, "[github]\nenabled = true\n"))

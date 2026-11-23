@@ -1,7 +1,6 @@
 """Models: one small interface, an OpenAI-compatible client, and a scripted model for tests.
 
-A model takes chat messages and tool specs and returns a Reply. `purpose` is "turn" for a
-working call and "fold" for a summary of old memory.
+Each call takes a duty label and returns a reply with any usage the endpoint provides.
 """
 
 from __future__ import annotations
@@ -9,12 +8,12 @@ from __future__ import annotations
 import inspect
 import json
 import os
-import time
 import types
 import typing
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Any, Protocol
 
 
@@ -33,10 +32,12 @@ class ToolCall:
 class Reply:
     content: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
+    model: str = ""
+    usage: dict = field(default_factory=dict)
 
 
 class Model(Protocol):
-    def complete(self, messages: list[dict], tools: list[dict], purpose: str = "turn") -> Reply: ...
+    def complete(self, messages: list[dict], tools: list[dict], *, duty: str) -> Reply: ...
 
 
 # --- tool specs from type hints -------------------------------------------------------------
@@ -82,23 +83,26 @@ class OpenAIModel:
     Timeouts and retries are the client library's own defaults. This code sets none.
     """
 
-    def __init__(self, base_url: str, api_key: str, model: str):
+    def __init__(self, base_url: str, api_key: str, model: str, gate_model: str | None = None):
         try:
             import openai
         except ImportError as e:
             raise ModelError("install the extra: uv sync --extra openai") from e
         self.client = openai.OpenAI(base_url=base_url, api_key=api_key)
         self.model = model
+        self.gate_model = gate_model or model
 
     @classmethod
     def from_env(cls) -> "OpenAIModel":
         missing = [k for k in ("STEWARD_BASE_URL", "STEWARD_API_KEY", "STEWARD_MODEL") if not os.environ.get(k)]
         if missing:
             raise ModelError("set " + ", ".join(missing))
-        return cls(os.environ["STEWARD_BASE_URL"], os.environ["STEWARD_API_KEY"], os.environ["STEWARD_MODEL"])
+        return cls(os.environ["STEWARD_BASE_URL"], os.environ["STEWARD_API_KEY"], os.environ["STEWARD_MODEL"],
+                   os.environ.get("STEWARD_GATE_MODEL"))
 
-    def complete(self, messages: list[dict], tools: list[dict], purpose: str = "turn") -> Reply:
-        kwargs: dict = {"model": self.model, "messages": messages}
+    def complete(self, messages: list[dict], tools: list[dict], *, duty: str) -> Reply:
+        model = self.gate_model if duty == "gate" else self.model
+        kwargs: dict = {"model": model, "messages": messages, "extra_headers": {"X-Steward-Duty": duty}}
         if tools:
             kwargs["tools"] = tools
         try:
@@ -108,7 +112,10 @@ class OpenAIModel:
                      for c in (msg.tool_calls or [])]
         except Exception as e:  # every failure of the call or its parse is a model failure
             raise ModelError(f"model call failed: {e!r}") from e
-        return Reply(msg.content or "", calls)
+        usage = getattr(resp, "usage", None)
+        metrics = {name: value for name in ("prompt_tokens", "completion_tokens", "total_tokens", "cost")
+                   if (value := getattr(usage, name, None)) is not None}
+        return Reply(msg.content or "", calls, getattr(resp, "model", None) or model, metrics)
 
 
 # --- scripted model for tests ----------------------------------------------------------------
@@ -117,19 +124,18 @@ class ScriptedModel:
     """Returns the next reply from a fixed list. It records every request it gets.
 
     A step can be a Reply, an Exception to raise, or the string "block", which writes
-    `block_marker` and then sleeps, so that a test can kill the process mid-turn.
+    `block_marker` and then sleeps, so that a test can kill the process during a call.
     """
 
-    def __init__(self, steps: list, summary: str = "Older entries, folded.", block_marker: Path | None = None):
+    def __init__(self, steps: list, block_marker: Path | None = None):
         self.steps = list(steps)
-        self.summary = summary
         self.block_marker = block_marker
         self.requests: list[list[dict]] = []
+        self.duties: list[str] = []
 
-    def complete(self, messages: list[dict], tools: list[dict], purpose: str = "turn") -> Reply:
+    def complete(self, messages: list[dict], tools: list[dict], *, duty: str) -> Reply:
         self.requests.append([dict(m) for m in messages])
-        if purpose == "fold":
-            return Reply(self.summary)
+        self.duties.append(duty)
         if not self.steps:
             return Reply("Nothing more to do.")
         step = self.steps.pop(0)
@@ -138,8 +144,7 @@ class ScriptedModel:
         if step == "block":
             if self.block_marker:
                 self.block_marker.write_text("blocked\n")
-            while True:
-                time.sleep(3600)
+            Event().wait()
         return step
 
     @classmethod

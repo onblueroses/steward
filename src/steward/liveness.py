@@ -1,38 +1,37 @@
-"""A liveness check that runs outside the agent. It reads files only and calls no model.
-
-Exit 0: the last pass ended without failure. Exit 1: the last pass failed, or the oldest
-pending event is older than the optional limit `liveness_pending_age_seconds`.
-Exit 3: the check could not read the state. The repository sets no age limit by default,
-because no measurement stands behind one. Measure your feed, then add it with its source.
-"""
+"""Check the last pass without opening a tracker or calling a model."""
 
 from __future__ import annotations
 
 import json
+import math
 
 from .config import Config
 
 
 def check(config: Config, now: float) -> tuple[int, list[str]]:
-    stamp_path = config.state_dir / "stamp.json"
+    path = config.state_dir / "stamp.json"
     try:
-        stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return 3, [f"no stamp at {stamp_path}: the steward has not run"]
-    except (OSError, json.JSONDecodeError) as e:
-        return 3, [f"cannot read {stamp_path}: {e}"]
-    lines = [f"last pass {now - stamp['at']:.0f} s ago, ok={stamp['ok']}, pending={stamp['pending']}"]
-    code = 0
-    if not stamp["ok"]:
-        code = 1
-        lines += [f"failure: {f}" for f in stamp["failures"]]
-    oldest = stamp.get("oldest_pending_at")
-    limit = config.limit("liveness_pending_age_seconds")
-    if oldest is not None:
-        age = now - oldest
-        lines.append(f"oldest pending event: {age:.0f} s")
-        if limit is not None and age > limit:
+        stamp = json.loads(path.read_text(encoding="utf-8"))
+        age = now - stamp["at"]
+        oldest = stamp.get("oldest_pending_at")
+        pending_age = None if oldest is None else now - oldest
+        if (type(stamp["ok"]) is not bool or type(stamp["pending"]) is not int
+                or not math.isfinite(age)
+                or (pending_age is not None and not math.isfinite(pending_age))):
+            raise ValueError("invalid pass data")
+        failures = stamp["failures"]
+        if not isinstance(failures, list) or any(not isinstance(f, str) for f in failures):
+            raise ValueError("invalid pass failures")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return 3, [f"cannot read {path}: {exc}"]
+    lines = [f"last pass {age:.0f} s ago, ok={stamp['ok']}, pending={stamp['pending']}"]
+    lines.extend(f"failure: {failure}" for failure in failures)
+    if pending_age is not None:
+        lines.append(f"oldest pending event: {pending_age:.0f} s")
+    code = 0 if stamp["ok"] else 1
+    for observed, name in ((age, "liveness_pass_age_seconds"), (pending_age, "liveness_pending_age_seconds")):
+        limit = config.limits.get(name)
+        if observed is not None and limit is not None and observed > limit.value:
             code = 1
-            lines.append(f"stale: older than {limit:g} s ({config.limits['liveness_pending_age_seconds'].source})")
+            lines.append(f"{name} exceeded: {observed:g} s (source: {limit.source})")
     return code, lines
-

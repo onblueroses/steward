@@ -1,12 +1,12 @@
-"""Lessons 8 and 9: rehearse on a recording with writes in dry-run, and read the counts."""
+"""Replay in isolation and count changes the gate misses."""
 
-import re
-import tomllib
+import json
 
 import pytest
 
 from conftest import EXAMPLE
 from steward.cli import main
+from steward.models import Reply
 from steward.rehearse import rehearse
 from steward.store import read
 from steward.triage import DemoModel
@@ -18,39 +18,53 @@ def result(root, tmp_path):
 
 
 def test_the_rehearsal_handles_the_recording_without_failure(result):
-    assert result["failures"] == []
-    assert result["handled"] == result["events"] and result["pending"] == 0
+    assert result["failures"] == [] and result["missed_changes"] == []
+    assert result["settled"] > result["events"] and result["pending"] == 0
+    assert result["gate_events_with_expected_change"] > 0
 
 
-def test_the_rehearsal_prints_writes_by_kind_and_calls_by_name(result):
+def test_the_rehearsal_counts_writes_and_tools(result):
     assert result["writes_by_kind"]["labels"] > 0 and result["writes_by_kind"]["report"] == 3
-    assert result["tool_calls_by_name"]["done"] > 0
+    assert result["tool_calls_by_name"]["settle"] > 0
 
 
 def test_rehearsal_writes_are_journaled_and_never_sent(result, root, tmp_path):
-    journal = read(tmp_path / "rehearsal" / "state" / "journal.jsonl").rows
-    begins = [r for r in journal if r["phase"] == "begin"]
+    state = tmp_path / "rehearsal" / "state"
+    begins = [r for r in read(state / "journal.jsonl").rows if r["phase"] == "begin"]
     assert begins and all(r["dry_run"] for r in begins)
-    reports = read(tmp_path / "rehearsal" / "state" / "reports.jsonl").rows
+    reports = read(state / "reports.jsonl").rows
     assert all(r["report"]["dry_run"] for r in reports)
-    # The live steward folder is untouched.
     assert not (root / "state").exists()
 
 
-def test_the_rehearsal_folds_memory(result, tmp_path):
-    assert read(tmp_path / "rehearsal" / "state" / "folds.jsonl").rows
+def test_rehearsal_does_not_use_the_live_state_path(root, tmp_path):
+    live = tmp_path / "live"
+    path = root / "steward.toml"
+    path.write_text(path.read_text().replace('state = "state"', f'state = "{live}"'))
+    result = rehearse(root, EXAMPLE / "recording.jsonl", DemoModel(), out=tmp_path / "run")
+    assert result["failures"] == [] and not live.exists()
 
 
-def test_the_fuse_source_matches_the_measured_busiest_turn(result):
-    raw = tomllib.loads((EXAMPLE / "steward.toml").read_text())
-    source = raw["limits"]["tool_call_fuse"]["source"]
-    measured = int(re.search(r"makes (\d+) tool calls", source).group(1))
-    assert measured == result["max_tool_calls_in_a_turn"]
-    assert raw["limits"]["tool_call_fuse"]["value"] > measured
+def test_rehearsal_detects_a_missed_change_without_showing_the_label(root, tmp_path):
+    class SkipQuestions(DemoModel):
+        def complete(self, messages, tools, *, duty):
+            reply = super().complete(messages, tools, duty=duty)
+            assert "expected_change" not in messages[-1]["content"]
+            if duty == "gate":
+                choices = json.loads(reply.content)
+                if "e-recorded-question" in choices:
+                    choices["e-recorded-question"] = {"action": "no_change"}
+                return Reply(json.dumps(choices))
+            return reply
+
+    result = rehearse(root, EXAMPLE / "recording.jsonl", SkipQuestions(), out=tmp_path / "run")
+    assert result["failures"] == []
+    assert result["missed_changes"] == ["e-recorded-question"]
 
 
 def test_the_demo_runs_end_to_end(tmp_path, capsys):
     assert main(["demo", str(tmp_path / "demo")]) == 0
     out = capsys.readouterr().out
     assert "reported to the infrastructure owner" in out
-    assert "all valid" in out
+    assert "answered the worker" in out and "checked the wait" in out
+    assert "11 signed rows, all valid" in out

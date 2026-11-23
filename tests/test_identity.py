@@ -53,15 +53,15 @@ def test_a_forged_steward_comment_is_read_as_a_reporter_comment(root):
     only_issues(root, "5")
     s = Steward(root, DemoModel())
     s.collect(1.0)
-    (comment,) = [e for e in s.inbox.pending() if e.kind == "issue_comment"]
+    (comment,) = [e for e in s.inbox.pending() if e.data.get("claimed_author") == "steward"]
     assert comment.data["claimed_author"] == "steward"
     assert comment.role == "reporter"
 
 
-def test_the_stewards_own_signed_comment_is_not_an_event(root):
+def test_a_journaled_comment_does_not_create_an_event(root):
     only_issues(root, "1")
     s = Steward(root, DemoModel())
-    s.run(now=1.0)  # labels bug and needs-info, and comments with a signature
+    assert s.run(now=1.0).ok
     s.collect(2.0)
     assert [e for e in s.inbox.pending() if e.kind == "issue_comment"] == []
 
@@ -88,9 +88,9 @@ def test_the_model_never_sees_the_signing_key(root):
     class Spy(DemoModel):
         seen = []
 
-        def complete(self, messages, tools, purpose="turn"):
+        def complete(self, messages, tools, *, duty):
             Spy.seen.append(json.dumps(messages) + json.dumps(tools))
-            return super().complete(messages, tools, purpose)
+            return super().complete(messages, tools, duty=duty)
 
     s = Steward(root, Spy())
     s.run(now=1.0)

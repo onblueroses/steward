@@ -1,0 +1,10 @@
+{
+  "id": "6",
+  "labels": [],
+  "comments": [],
+  "title": "Typo in the install section of the readme",
+  "body": "The install section says 'intall'.",
+  "related": [
+    "5"
+  ]
+}

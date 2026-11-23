@@ -11,7 +11,7 @@ def test_tool_specs_have_types_and_required_parameters():
     params = spec["function"]["parameters"]
     assert spec["function"]["name"] == "set_labels"
     assert params["properties"]["labels"] == {"type": "array", "items": {"type": "string"}}
-    assert set(params["required"]) == {"issue_id", "labels"}
+    assert set(params["required"]) == {"event_id", "labels"}
 
 
 def test_an_unsupported_type_is_refused():

@@ -19,16 +19,20 @@ class Journal:
         self.path = path
 
     def rows(self) -> list[dict]:
-        return store.read(self.path).rows
+        rows = store.read(self.path)
+        if rows.bad_lines:
+            raise WriteFailed(f"journal lines {rows.bad_lines} do not parse")
+        return rows.rows
 
     def begin(self, kind: str, target: str, before: Any, intended: Any, dry_run: bool,
               at: float, undo_of: str | None = None) -> str:
-        number = sum(1 for r in self.rows() if r.get("phase") == "begin") + 1
-        jid = f"j-{number}"
-        store.append(self.path, {
-            "id": jid, "phase": "begin", "kind": kind, "target": target, "before": before,
-            "intended": intended, "dry_run": dry_run, "undo_of": undo_of, "at": at,
-        })
+        with store.lock(self.path.with_suffix(".lock")):
+            number = sum(1 for r in self.rows() if r.get("phase") == "begin") + 1
+            jid = f"j-{number}"
+            store.append(self.path, {
+                "id": jid, "phase": "begin", "kind": kind, "target": target, "before": before,
+                "intended": intended, "dry_run": dry_run, "undo_of": undo_of, "at": at,
+            })
         return jid
 
     def end(self, jid: str, ok: bool, after: Any = None, error: str | None = None) -> None:
@@ -74,6 +78,7 @@ def journaled_write(journal: Journal, *, kind: str, target: str, read: Callable[
         return jid
     try:
         send()
+        store.crashpoint("journal:after_send")
         after = read()
     except Exception as e:
         journal.end(jid, ok=False, error=repr(e))

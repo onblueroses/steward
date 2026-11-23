@@ -1,151 +1,132 @@
 # Details
 
-This page gives the depth behind the README: the files, the order of each operation, the exit
-codes, and the omitted features.
-
-## The state folder
-
-Every file in `state/` is append-only JSONL, except the SQLite question store, the key and the stamp.
-
-| File | What it holds | Written by |
-|---|---|---|
-| `inbox/events.jsonl` | every event, once, keyed by a digest | adapters, the operator door, `collect` |
-| `inbox/acks.jsonl` | one row for each finished event, with its outcome signature | `done`, `report_to_owner` |
-| `record.jsonl` | every event, model reply, tool call, result and failure | each turn |
-| `folds.jsonl` | summaries of old stretches of the record | the context compiler |
-| `journal.jsonl` | a `begin` and an `end` row for each write | `journaled_write` |
-| `outcomes.jsonl` | signed outcomes | `done` |
-| `reports.jsonl` | signed reports to other owners | `report_to_owner` |
-| `reminders.jsonl` | reminders that the agent set | `remind` |
-| `questions.sqlite` | questions, options, answers | `ask_operator`, `steward answer` |
-| `key` | the HMAC key, mode 0600 | the first start |
-| `stamp.json` | the result of the last pass | the end of each pass |
-
-`store.append` writes one row and calls `fsync` before it returns. A kill during an append can
-leave a torn last line. The next append starts a new line first, so the fragment does not
-swallow the next row. A line that does not parse is reported as a failure of the pass. It is
-never dropped in silence.
-
 ## One pass
 
-1. `collect` puts every new fact into the inbox: new issues and comments, due reminders,
-   answered questions, and open journal entries.
-2. The wake gate sorts every pending event into `wake`, `waiting` or `deferred`.
-3. When nothing wakes, the pass writes the stamp and ends.
-4. A turn offers the woken and the deferred events. A waiting event is not offered before its
-   due time.
-5. The model calls tools until it returns a reply without a tool call, or until
-   `report_to_owner` or the fuse ends the turn.
-6. The pass runs another turn while events wake and the last turn finished at least one event.
+1. The router collects tracker events, answers, due waits and interrupted writes. It saves them in the durable inbox.
+2. The router groups the snapshot by connected issue family. A family includes parents, siblings and related issues.
+3. The router locks each family it offers to the gate or a duty. An event on a busy family stays pending.
+4. The program resumes saved settlements and handles known events, such as issues that are already closed. The gate classifies the remaining events in one call.
+5. Each selected issue and duty gets one fresh run. The runner validates each reply before it applies the calls.
+6. After a successful run, the runner saves signed outcomes and writes the acknowledgments. The pass then writes its stamp.
 
-The turn message carries every offered event, the ids that woke the turn, the waiting events and
-the open questions. The standing file says that these arrive without a call. No tool lists events.
+The gate can return `no_change`, select a duty, refer work to another owner or add an event to a batch. The router groups events for the same issue and duty. A missing or unclear choice opens the review duty. A failed gate call leaves its events pending.
 
-## Acknowledge an event
+Each duty starts a fresh run with its instructions and the facts for the current issue. The runner gives each tool result to the next model call in that run.
 
-`done(event_id, outcome)` does three things in this order:
+The run stops when the model settles every event or sends a reply with no tool calls. The tool loop has no configured cap. A tool failure or an unsettled event leaves the batch pending. The runner keeps the journal entries for tracker writes it sends.
 
-1. It builds the outcome row: event, outcome text, status, failures of the turn, turn number.
-2. It signs the row and appends it to `outcomes.jsonl`.
-3. It appends the ack to `acks.jsonl`.
+Use a supervisor or feed hook to start the next pass. Schedule the earliest value from `steward next-due` as Unix seconds. An empty result means there is no active wait. Recheck the due time after a pass because a run can create or close a wait.
 
-A kill between step 2 and step 3 offers the event again at the next start. Delivery is therefore
-at least once. `test_kill.py` shows the outcome twice and the ack once.
+## Durable state
 
-The status is `failed` when any tool call of the turn failed. The failures go into the outcome.
-So a failed read can never produce a clean outcome.
+| File in `state/` | Contents |
+|---|---|
+| `inbox/events.jsonl` | One row per event ID. |
+| `inbox/acks.jsonl` | One row per acknowledgment, with its outcome signature. |
+| `duties.sqlite` | The wait ledger, owner index, ticket notes and signed settlements ready for acknowledgment. |
+| `questions.sqlite` | Questions, options, the duty that asked and the operator's answer. |
+| `journal.jsonl` | The state before each write, its intent and the result. |
+| `outcomes.jsonl` and `reports.jsonl` | Signed outcomes and reports for other owners. |
+| `record.jsonl` | Model inputs, replies, tool results and failures. |
+| `families/` | Lock files. The operating system releases a lock when a process exits. |
+| `stamp.json` | The last pass result and the age data for pending events. |
 
-## Order of a write
+The inbox and logs use append and fsync. If an append leaves a torn line, the next append starts a new line. A pass reports a damaged inbox or outcome log as a failure.
 
-`journaled_write` reads the state before and appends a `begin` row with the intent. Then it sends
-the write, reads the state back and appends an `end` row. Label writes also compare the read-back with the
-intent. A difference ends the entry as failed.
+A wait records the issue, the dependency, the next check time and the reason for that time. The due list emits one event per wait. A settled check closes the wait. A duty can record one replacement wait and one ticket note. If a wait refers to an operator question, the settled answer closes that wait.
 
-A kill after the `begin` row leaves an open entry. At the next start it becomes an `open_write`
-event with the note "Write begun, outcome unknown". The agent reads the target and marks the event
-done. Its outcome closes the entry as "outcome unknown", so undo refuses it.
+The runner stores a signed settlement with the wait and note changes in one database transaction. It copies the signed outcome to the log before it acknowledges the event. If the runner stops between these steps, the next pass uses the saved settlement to acknowledge the event. It makes no model call for that event.
 
-Undo of a label write sets the old labels again, through the journal. It refuses when the labels
-changed after the write. Undo of a comment adds a correction comment. Nothing is deleted.
+## The local tracker and its write checks
 
-## Identity
+The demo uses fictional issues in local files. Use `parent` and `related` in these files to group related issues. An operator can answer a question with `steward answer`. The answer resumes the duty that asked.
 
-The adapter sets `sender` and `role` on each event. The local tracker takes the sender from the
-owner of the issue file. Every issue and comment gets the role `reporter`. The GitHub adapter
-takes the sender from `user.login`, and gives `operator` only to logins in `operator_logins`.
+The demo blocks changes to the labels, state and assignees of an open issue with an assignee. It checks for an assignee again before the write. A duty can append a comment. The runner uses the journal to avoid processing its own comments as new events.
 
-The operator door is the command line. `answer`, `tell` and `undo` check the Unix account that
-runs them against `operator_uids`. Text inside an event never changes its role.
+A tracker write reads the old state, saves its intent, sends the write and checks the result. The next pass makes an interrupted journal entry an event. The recovery duty checks the issue and keeps the uncertain result in the journal.
 
-The steward signs its own comments. The adapter skips a comment as the steward's own only when its
-signature verifies. A comment with the author "steward" and a bad signature is a reporter's comment.
+`undo` restores a field if its current value still matches the result in the journal. To undo a comment, it adds a correction. For an interrupted write, use the journal ID from `status`. For a completed write, use the journal ID from the audit.
 
-## Memory
+## Models and limits
 
-The context of a turn has three parts:
+The default scripted model runs offline. Use `--model script:FILE` to replay a fixed sequence of replies. Use `uv sync --extra openai` for an OpenAI-compatible endpoint.
 
-- The head: the start of the first turn, verbatim.
-- The folds: summaries, in order.
-- The tail: every entry after the last fold, verbatim.
+To configure the endpoint, set these variables.
 
-When the parts are larger than `context_budget_tokens`, the compiler folds the oldest entries
-of the tail into one summary. One fold takes up to `fold_chunk_tokens`. The newest turn is never
-folded. With no budget in the config, nothing folds. A failed fold call is a failure of the turn,
-and the events stay pending.
+- Set `STEWARD_BASE_URL` to the endpoint URL.
+- Set `STEWARD_API_KEY` to the API key.
+- Set `STEWARD_MODEL` to the model name.
 
-Token counts are an estimate of four characters for each token. The estimate only sizes the view.
+Set `STEWARD_GATE_MODEL` to use a cheaper model for the gate. Each request carries its duty in `X-Steward-Duty`.
 
-`history_search(pattern)` searches the raw record with a Python regular expression. A bad pattern
-is a failure. It never reads as "no match".
+`steward usage` groups calls and reported tokens by duty and model. It includes a cost value when the provider returns one. Calls without usage appear as counts.
+
+The example sets no numeric limits. To add a limit, put its value, kind and source under `[limits.NAME]`. A kind is `system`, `measured` or `ruling`. Unix account IDs are identities. The loader rejects unsourced limits and numbers in other fields.
+
+## Run and rehearse
+
+```bash
+uv run steward --root demo status
+uv run steward --root demo liveness
+uv run steward --root demo usage
+uv run steward --root demo search 'reproduction steps'
+uv run steward --root demo run --replay example/recording.jsonl
+```
+
+A rehearsal uses an isolated snapshot tracker and dry-run writes. It reads recorded time in order. Mark events with `expected_change` in the recording to measure missed changes. The model does not see that field.
+
+The example recording produced this output.
+
+```json
+{
+  "folder": "demo/rehearsals/20260101T000000",
+  "events": 17,
+  "settled": 19,
+  "pending": 0,
+  "gate_calls": 14,
+  "duty_runs": 18,
+  "writes_by_kind": {
+    "comment": 3,
+    "labels": 9,
+    "question": 1,
+    "report": 3
+  },
+  "tool_calls_by_name": {
+    "ask_operator": 1,
+    "comment": 3,
+    "note": 6,
+    "report_to_owner": 3,
+    "set_labels": 9,
+    "settle": 18,
+    "wait": 2
+  },
+  "gate_events_with_expected_change": 13,
+  "missed_changes": [],
+  "failures": []
+}
+```
+
+The extra settlements came from the due list. The gate missed none of the 13 annotated changes.
+
+Use `run --dry-run` to read the local tracker and journal proposed writes in a separate state folder. A normal pass can update the local tracker.
 
 ## Exit codes
 
 | Code | Meaning |
 |---|---|
-| 0 | The command succeeded. `verify`: every row has a valid signature. |
-| 1 | The pass ran and recorded a failure. `liveness`: the last pass failed. |
-| 3 | Refused or unusable: bad config, unknown account, missing key, bad pattern, any unexpected error. |
-| 10 | `verify` found rows without a valid signature. |
+| 0 | The operation succeeded. |
+| 1 | A pass, rehearsal or liveness check recorded a failure. |
+| 2 | The command line syntax was invalid. |
+| 3 | The operation was refused or the check could not run. |
+| 10 | The signature check found invalid rows. |
 
-The CLI catches every exception and returns 3. A crash can therefore never look like a pass.
+The liveness check reads the pass stamp and calls no model. An operator can set a sourced limit for the age of a pass or of a pending event.
+Use `liveness_pass_age_seconds` or `liveness_pending_age_seconds`.
 
-## Limits
+## Upgrade from 0.4
 
-`config.load` refuses a number outside `[limits]` and a limit without `kind` and `source`. The
-kinds are `system` (a limit of the system itself), `measured`, `ruling` and `guard`.
+Use the new preamble, duty files and routing table. Keep the state folder to preserve the inbox, questions, journal and audit. Existing saved questions use the `new-issue` duty unless they already carry a duty label. The runner does not read old reminder or summary files. Review any open reminders and record live dependencies as waits.
 
-| Limit | Kind | Why |
-|---|---|---|
-| `tool_call_fuse` | guard | Stops a runaway turn. It is twice the busiest measured turn. A test ties the value to the rehearsal. |
-| `comment_settle_seconds` | ruling | Lets a burst of comments end before one turn reads them. |
-| `context_budget_tokens` | ruling | Small in the demo, so that a fold happens in the rehearsal. |
-| `fold_chunk_tokens` | ruling | Half of the demo budget. A fold has an almost fixed price, so measure it on your model before you change it. |
+The local example uses its issue tracker and local state. It records reports in the signed log.
 
-Some values are absent on purpose. The model client keeps its own default timeout and retries.
-`liveness` has no age limit until you measure your feed and add `liveness_pending_age_seconds`.
-Searches and lists have no caps.
-
-## Rehearsal
-
-`steward run --replay FILE` makes a folder under `rehearsals/`. It copies the three steward files
-and builds a read-only tracker from the issue snapshots in the recording. It has no adapter to a
-live tracker. Writes run in dry-run: they are journaled and not sent. A recording has the format of
-`inbox/events.jsonl`, so the inbox of a live steward is also a recording.
-
-Do not run a dry-run phase on a live feed. The agent would close events whose writes never landed.
-
-## Omitted features
-
-- **A long-running process.** `steward run` is one pass. A supervisor starts it, for example a
-  systemd path unit on the tracker folder or a timer. A persistent-agent host does this in
-  production.
-- **Comments from GitHub.** The GitHub adapter reads issues, labels and comments, and writes
-  labels and comments. It makes events for new issues only.
-- **Push of questions to a phone.** Questions wait in SQLite until the operator runs
-  `steward questions`. A notifier would read the same table.
-- **Gated actions.** The tool set has no delete, close or send tool. Actions such as payments or
-  messages in the operator's name stay outside the tool set.
-- **A lint of the standing file.** The rehearsal prints counts for a person to read. It does not
-  find a rule that the agent can settle only by a write. Read the counts and the comments.
-- **Scale.** Each operation reads its JSONL file in full. That is simple and correct for a demo.
-  A large inbox needs an index.
+If you use an existing workspace, disable any live tracker in its configuration before starting this version. Set the operator account explicitly in `[identity]` if the workspace needs operator commands. A fresh workspace from `steward init` includes the local operator account.

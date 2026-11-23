@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-23
+
+### Added
+
+- One router pass with family locks, a judgment gate and fresh runs for selected duties.
+- A wait ledger, a due list, an owner index and a ticket note for each issue.
+- Write checks for author text and assigned issues. Each model call carries its duty label.
+- Offline examples for worker questions, duplicate issues, due waits and operator answers.
+- Replay metrics for missed changes and restart tests for signed settlements.
+
+### Changed
+
+- Operator answers reopen the duty that asked.
+- The runner saves a signed settlement before it acknowledges an event.
+
+### Removed
+
+- Folded memory, the context compiler, the resident turn loop and the heartbeat.
+- The built-in GitHub adapter. The example uses a local tracker.
+
 ## [0.4.0] - 2026-11-16
 
 ### Changed

@@ -1,21 +1,17 @@
-"""The example domain: an issue tracker held in local JSON files.
-
-`tracker/issues/<id>.json` holds one issue: id, title, body, labels, comments. The adapter
-turns new issues and new comments into events. It takes the sender from the file owner, the
-only identity the file system gives. A name written inside a file is data, never identity.
-"""
+"""Read and update the fictional issue tracker used by the offline example."""
 
 from __future__ import annotations
 
 import json
-import pwd
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Protocol
 
 from . import store
 from .inbox import Event, make_event
-from .signing import Signer
+from .journal import Journal
 
 ISSUE_ID = re.compile(r"^[A-Za-z0-9_-]+$")
 STEWARD_AUTHOR = "steward"
@@ -27,35 +23,39 @@ class TrackerError(Exception):
 
 class Tracker(Protocol):
     def ingest(self, now: float) -> tuple[list[Event], list[str]]: ...
+    source: str
+    def layout(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]: ...
+    def owners(self, issue_id: str) -> list[str]: ...
     def get(self, issue_id: str) -> dict: ...
     def labels(self, issue_id: str) -> list[str]: ...
     def comments(self, issue_id: str) -> list[dict]: ...
     def set_labels(self, issue_id: str, labels: list[str]) -> None: ...
     def add_comment(self, issue_id: str, comment: dict) -> None: ...
-
-
-def _account(uid: int) -> str:
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except KeyError:
-        return f"uid:{uid}"
+    def set_field(self, issue_id: str, field: str, value: str | list[str]) -> None: ...
 
 
 class LocalTracker:
     source = "local"
 
-    def __init__(self, root: Path, signer: Signer):
+    def __init__(self, root: Path, journal: Journal):
         self.dir = root / "issues"
-        self.signer = signer
+        self._layout: dict = {}
+        self._owners: dict = {}
+        self.journal = journal
 
     def _path(self, issue_id: str) -> Path:
-        if not ISSUE_ID.match(issue_id):
+        if not isinstance(issue_id, str) or not ISSUE_ID.fullmatch(issue_id):
             raise TrackerError(f"bad issue id {issue_id!r}")
         return self.dir / f"{issue_id}.json"
 
-    def _load(self, path: Path) -> dict:
+    def _load(self, path: Path) -> tuple[dict, os.stat_result]:
         try:
-            issue = json.loads(path.read_text(encoding="utf-8"))
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as f:
+                info = os.fstat(f.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise TrackerError(f"{path.name} is not a regular issue file")
+                issue = json.load(f)
         except FileNotFoundError as e:
             raise TrackerError(f"no issue file {path.name}") from e
         except (OSError, json.JSONDecodeError) as e:
@@ -64,10 +64,17 @@ class LocalTracker:
             raise TrackerError(f"{path.name} is not an issue")
         issue.setdefault("labels", [])
         issue.setdefault("comments", [])
-        return issue
+        issue.setdefault("state", "open")
+        issue.setdefault("assignees", [])
+        if not isinstance(issue["assignees"], list) or any(
+            not isinstance(assignee, str) for assignee in issue["assignees"]
+        ):
+            raise TrackerError(f"{path.name} assignees must be a list of names")
+        issue["id"] = path.stem
+        return issue, info
 
     def get(self, issue_id: str) -> dict:
-        return self._load(self._path(issue_id))
+        return self._load(self._path(issue_id))[0]
 
     def labels(self, issue_id: str) -> list[str]:
         return list(self.get(issue_id)["labels"])
@@ -75,50 +82,70 @@ class LocalTracker:
     def comments(self, issue_id: str) -> list[dict]:
         return list(self.get(issue_id)["comments"])
 
-    def _save(self, issue_id: str, issue: dict) -> None:
-        store.write_atomic(self._path(issue_id), json.dumps(issue, indent=2, ensure_ascii=False) + "\n")
+    def _save(self, issue_id: str, issue: dict, original: os.stat_result) -> None:
+        store.write_atomic(self._path(issue_id), json.dumps(issue, indent=2, ensure_ascii=False) + "\n",
+                           original=original)
 
     def set_labels(self, issue_id: str, labels: list[str]) -> None:
-        issue = self.get(issue_id)
-        issue["labels"] = labels
-        self._save(issue_id, issue)
+        self.set_field(issue_id, "labels", labels)
+
+    def set_field(self, issue_id: str, field: str, value: str | list[str]) -> None:
+        if field not in {"labels", "state", "assignees"}:
+            raise TrackerError("author text cannot be edited")
+        issue, original = self._load(self._path(issue_id))
+        issue[field] = value
+        self._save(issue_id, issue, original)
 
     def add_comment(self, issue_id: str, comment: dict) -> None:
-        issue = self.get(issue_id)
+        issue, original = self._load(self._path(issue_id))
         issue["comments"].append(comment)
-        self._save(issue_id, issue)
+        self._save(issue_id, issue, original)
 
-    def is_own(self, issue_id: str, comment: dict) -> bool:
-        """A comment is the steward's own only when its signature verifies."""
-        body = {"issue": issue_id, "text": comment.get("text")}
-        return comment.get("author") == STEWARD_AUTHOR and self.signer.verify(body, comment.get("sig"))
+    def layout(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        return self._layout, self._owners
+
+    def owners(self, issue_id: str) -> list[str]:
+        return self._assignees(self.get(issue_id))
+
+    @staticmethod
+    def _assignees(issue: dict) -> list[str]:
+        return list(issue["assignees"]) if issue["state"] == "open" else []
 
     def ingest(self, now: float) -> tuple[list[Event], list[str]]:
-        """Events for every issue and every comment that is not the steward's own.
-
-        Returns (events, failures). An unreadable file is a failure, never an empty result.
-        """
+        """Read issue events and collect any failures."""
         events: list[Event] = []
         failures: list[str] = []
+        self._layout, self._owners = {}, {}
         if not self.dir.is_dir():
             return [], [f"tracker folder {self.dir} is missing"]
+        written = {(entry["target"], store.digest(entry["intended"])) for entry in self.journal.writes()
+                   if entry["kind"] == "comment" and not entry["dry_run"]}
         for path in sorted(self.dir.glob("*.json")):
             issue_id = path.stem
             try:
-                issue = self._load(path)
-                sender = _account(path.stat().st_uid)
+                issue, _ = self._load(path)
+                related = issue.get("related", [])
+                parent = issue.get("parent")
+                if not isinstance(related, list) or any(not isinstance(i, str) for i in related):
+                    raise TrackerError("related must be a list of issue IDs")
+                if parent is not None:
+                    if not isinstance(parent, str):
+                        raise TrackerError("parent must be an issue ID")
+                    related = [*related, parent]
+                self._owners[issue_id] = self._assignees(issue)
+                self._layout[issue_id] = related
             except (TrackerError, OSError) as e:
                 failures.append(f"ingest {path.name}: {e}")
                 continue
             snapshot = {"issue_id": issue_id, "title": issue["title"], "body": issue.get("body", "")}
-            events.append(make_event("issue_opened", self.source, sender, "reporter", now, snapshot,
+            events.append(make_event("issue_opened", self.source, "demo-reporter", "reporter", now, snapshot,
                                      key=("local", "opened", issue_id)))
             for i, comment in enumerate(issue["comments"]):
-                if self.is_own(issue_id, comment):
+                if (issue_id, store.digest(comment)) in written:
                     continue
                 data = {"issue_id": issue_id, "index": i, "text": comment.get("text", ""),
                         "claimed_author": comment.get("author")}
-                events.append(make_event("issue_comment", self.source, sender, "reporter", now, data,
+                events.append(make_event("issue_comment", self.source, "demo-reporter", "reporter", now, data,
                                          key=("local", "comment", issue_id, i)))
         return events, failures
 
@@ -133,11 +160,26 @@ class SnapshotTracker:
 
     def __init__(self, events: list[Event]):
         self.issues: dict[str, dict] = {}
-        for e in events:
-            if e.kind == "issue_opened":
-                d = e.data
-                self.issues[d["issue_id"]] = {"id": d["issue_id"], "title": d["title"],
-                                              "body": d.get("body", ""), "labels": [], "comments": []}
+        for event in events:
+            self.observe(event)
+
+    def observe(self, event: Event) -> None:
+        data = event.data
+        if event.kind == "issue_opened":
+            self.issues[data["issue_id"]] = {
+                "id": data["issue_id"], "title": data["title"], "body": data.get("body", ""),
+                "labels": data.get("labels", []), "comments": [], "state": data.get("state", "open"),
+                "assignees": data.get("assignees", []), "related": data.get("related", []),
+            }
+        elif event.kind == "issue_comment" and data["issue_id"] in self.issues:
+            self.issues[data["issue_id"]]["comments"].append({"author": event.sender, "text": data["text"]})
+
+    def layout(self) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+        return ({key: issue["related"] for key, issue in self.issues.items()},
+                {key: self.owners(key) for key in self.issues})
+
+    def owners(self, issue_id: str) -> list[str]:
+        return []
 
     def ingest(self, now: float) -> tuple[list[Event], list[str]]:
         return [], []
@@ -157,4 +199,7 @@ class SnapshotTracker:
         raise TrackerError("a rehearsal sends no writes")
 
     def add_comment(self, issue_id: str, comment: dict) -> None:
+        raise TrackerError("a rehearsal sends no writes")
+
+    def set_field(self, issue_id: str, field: str, value: str | list[str]) -> None:
         raise TrackerError("a rehearsal sends no writes")

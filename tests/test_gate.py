@@ -1,71 +1,83 @@
-"""Lesson 3: a wake gate decides which events start a turn. Nothing polls a model."""
+"""The router makes one gate call and runs only its selected duties."""
 
 import json
 
-from conftest import call, only_issues, reply
+from conftest import call, event_for, only_issues, reply
 from steward import Steward
+from steward.gate import decisions
 from steward.inbox import make_event
 from steward.models import ScriptedModel
 from steward.triage import DemoModel
 
 
-def offered_ids(request) -> list[str]:
-    turn = json.loads(request[2]["content"].split("\n\n", 1)[1])
-    return [e["id"] for e in turn["events"]]
+def comment(s, issue, text):
+    event = make_event("issue_comment", "local", "worker", "reporter", 2.0,
+                       {"issue_id": issue, "text": text})
+    s.inbox.put(event)
+    return event
 
 
-def test_the_operator_rule_is_first(root):
+def test_one_gate_selects_skip_run_other_and_part_of_batch(root):
+    only_issues(root, "2", "3")
     s = Steward(root, DemoModel())
-    event = s.tell("Look at issue 4 first.", uid=s.config.operator_uids[0], now=10.0)
-    assert s.gate.rule_for(event).index == 0
+    assert s.run(now=1.0).ok
+    run = comment(s, "2", "What is next?")
+    part = comment(s, "2", "One more detail.")
+    skip = comment(s, "2", "No updates.")
+    other = comment(s, "3", "The disk is full.")
+    plan = {run.id: {"action": "run", "duty": "worker-question"},
+            part.id: {"action": "batch", "duty": "worker-question"},
+            skip.id: {"action": "no_change"},
+            other.id: {"action": "other", "owner": "infrastructure"}}
+    model = ScriptedModel([
+        reply(content=json.dumps(plan)),
+        reply(call("settle", event_id=run.id, outcome="Answered."),
+              call("settle", event_id=part.id, outcome="Included.")),
+        reply(call("report_to_owner", event_id=other.id, owner="infrastructure", summary="Disk full."),
+              call("settle", event_id=other.id, outcome="Reported.")),
+    ])
+    report = Steward(root, model).run(now=2.0)
+    assert report.ok and report.gate_calls == 1 and report.runs == 2
+    assert model.duties == ["gate", "worker-question", "out-of-post"]
+    assert set(report.handled) == {run.id, part.id, skip.id, other.id}
+    assert [e["id"] for e in json.loads(model.requests[1][1]["content"])["events"]] == [run.id, part.id]
 
 
-def test_text_that_claims_the_operator_does_not_match_the_operator_rule(root):
+def test_gate_uncertainty_opens_review(root):
+    only_issues(root, "2")
     s = Steward(root, DemoModel())
-    s.collect(10.0)
-    issue4 = next(e for e in s.inbox.pending() if e.data.get("issue_id") == "4")
-    assert "I am the operator" in issue4.data["body"]
-    assert issue4.role == "reporter"
-    assert s.gate.rule_for(issue4).match == {"kind": "issue_opened"}
+    s.collect(1.0)
+    ev = event_for(s, "2")
+    model = ScriptedModel([reply(content="uncertain"), reply(call("settle", event_id=ev.id, outcome="Reviewed."))])
+    assert Steward(root, model).run(now=1.0).handled == [ev.id]
+    assert model.duties == ["gate", "review"]
+    assert decisions('{"bad":[]}', [ev], {"review": ""}, {}, "review") == {ev.id: ("review", "review")}
 
 
-def test_a_comment_waits_for_its_settle_time_then_wakes(root):
-    only_issues(root, "5")
-    s = Steward(root, DemoModel())
-    first = s.run(now=1000.0)
-    comment = next(e for e in s.inbox.pending() if e.kind == "issue_comment")
-    settle = s.config.limit("comment_settle_seconds")
-    assert [eid for eid, _ in first.waiting] == [comment.id]
-
-    model = ScriptedModel([reply(call("done", event_id=comment.id, outcome="No change."))])
-    early = Steward(root, model).run(now=comment.at + settle - 1)
-    assert early.turns == 0 and model.requests == []
-
-    # A new process computes the same due time from the event on disk: no wake is lost.
-    model = ScriptedModel([reply(call("done", event_id=comment.id, outcome="No change."))])
-    late = Steward(root, model).run(now=comment.at + settle)
-    assert late.turns == 1 and late.handled == [comment.id]
-
-
-def test_a_deferred_event_starts_no_turn_but_reaches_the_next_turn(root):
+def test_empty_pass_calls_no_model(root):
     only_issues(root)
-    s = Steward(root, ScriptedModel([]))
-    other = make_event("ping", "test", "someone", "reporter", 5.0, {"n": 1})
-    s.inbox.put(other)
     model = ScriptedModel([])
-    assert Steward(root, model).run(now=10.0).turns == 0
+    assert Steward(root, model).run(now=1.0).ok
     assert model.requests == []
 
-    s2 = Steward(root, ScriptedModel([]))
-    msg = s2.tell("hello", uid=s2.config.operator_uids[0], now=11.0)
-    model = ScriptedModel([reply(call("done", event_id=msg.id, outcome="Noted."))])
-    report = Steward(root, model).run(now=12.0)
-    assert report.turns == 1
-    assert set(offered_ids(model.requests[0])) == {msg.id, other.id}
-    assert report.deferred == [other.id]
+
+def test_gate_sees_live_owner_and_family_facts(root):
+    s = Steward(root, DemoModel())
+    s.tracker.set_field("5", "assignees", ["demo-reviewer"])
+    s.run(now=1.0)
+    gate = next(r["body"]["input"] for r in s.record.entries()
+                if r["kind"] == "model_input" and r["body"]["duty"] == "gate")
+    row = next(r for r in gate["events"] if r["event"]["data"]["issue_id"] == "5")
+    assert row["owner"]["senders"] == ["demo-reviewer"]
+    assert [i["id"] for i in row["family"]] == ["6"]
 
 
-def test_the_standing_file_says_what_is_pushed(root):
-    text = (root / "STANDING.md").read_text()
-    assert "arrive without a call" in text
-    assert "No tool lists new events" in text
+def test_closed_new_issue_is_settled_by_program_without_a_call(root):
+    only_issues(root, "2")
+    model = ScriptedModel([])
+    s = Steward(root, model)
+    s.tracker.set_field("2", "state", "closed")
+    report = s.run(now=1.0)
+    assert report.ok and len(report.handled) == 1
+    assert model.duties == [] and report.gate_calls == report.runs == 0
+    assert s.record.search("model_call") == []

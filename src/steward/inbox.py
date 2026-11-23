@@ -16,9 +16,9 @@ from . import store
 @dataclass(frozen=True)
 class Event:
     id: str
-    kind: str      # issue_opened, issue_comment, answer, reminder, open_write, message
+    kind: str      # issue_opened, issue_comment, answer, due, open_write, message
     source: str    # the adapter that made the event
-    sender: str    # identity as the adapter saw it: a file owner, an API user, a Unix account
+    sender: str
     role: str      # "operator" or "reporter", set by the adapter, never read from text
     at: float
     data: dict = field(default_factory=dict)
@@ -44,10 +44,11 @@ class Inbox:
 
     def put(self, event: Event) -> bool:
         """Store an event. Returns False when an event with this id is already stored."""
-        if any(row.get("id") == event.id for row in self._events().rows):
-            return False
-        store.append(self.events_path, event.to_row())
-        return True
+        with store.lock(self.events_path.with_suffix(".lock")):
+            if any(row.get("id") == event.id for row in self._events().rows):
+                return False
+            store.append(self.events_path, event.to_row())
+            return True
 
     def ack(self, event_id: str, outcome_sig: str) -> None:
         store.append(self.acks_path, {"id": event_id, "outcome_sig": outcome_sig})
@@ -78,18 +79,3 @@ class Inbox:
             if bad:
                 out[path.name] = bad
         return out
-
-
-class Reminders:
-    """Timed reminders the agent sets for itself. They are on disk, so a restart keeps them."""
-
-    def __init__(self, path: Path):
-        self.path = path
-
-    def add(self, due: float, note: str, now: float) -> str:
-        rid = "r-" + store.digest({"due": due, "note": note, "at": now})[:8]
-        store.append(self.path, {"id": rid, "due": due, "note": note, "set_at": now})
-        return rid
-
-    def due(self, now: float) -> list[dict]:
-        return [row for row in store.read(self.path).rows if row.get("due", now + 1) <= now]

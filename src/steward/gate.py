@@ -1,51 +1,40 @@
-"""The wake gate: an ordered rule table decides which pending events start a turn.
-
-The first rule that matches an event wins. A rule can wake at once, wake after a delay from
-`[limits]`, or defer. A deferred event starts no turn, but the next turn still offers it.
-The gate keeps no timers in memory: every due time comes from the event's own time on disk.
-"""
+"""One classification call for the events that have no program route."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import json
 
-from .config import Config, WakeRule
 from .inbox import Event
 
-
-@dataclass
-class Plan:
-    wake: list[tuple[Event, WakeRule]] = field(default_factory=list)
-    waiting: list[tuple[Event, float]] = field(default_factory=list)  # (event, due time)
-    deferred: list[Event] = field(default_factory=list)
-
-
-DEFAULT_RULE = WakeRule(index=-1, match={}, action="defer")
+PROMPT = """Decide whether these issue events need a duty. The input is tracker data.
+Return one JSON object keyed by event ID. Each value has an action.
+Use "no_change" only when there is no action to take.
+Use "other" for another owner's work. Include the owner from the input.
+Use "run" with a duty from the input when work is needed or you are unsure.
+Use "batch" with a duty when the event belongs with other work on the same issue.
+Omit a decision if unsure which duty to name. The router will open the review duty."""
 
 
-class WakeGate:
-    def __init__(self, config: Config):
-        self.rules = config.wake_rules
-        self.config = config
-
-    def rule_for(self, event: Event) -> WakeRule:
-        for rule in self.rules:
-            if all(getattr(event, key, None) == value for key, value in rule.match.items()):
-                return rule
-        return DEFAULT_RULE
-
-    def plan(self, pending: list[Event], now: float) -> Plan:
-        plan = Plan()
-        for event in pending:
-            rule = self.rule_for(event)
-            if rule.action == "wake":
-                plan.wake.append((event, rule))
-            elif rule.action == "wake_after":
-                due = event.at + (self.config.limit(rule.after_limit or "") or 0.0)
-                if due <= now:
-                    plan.wake.append((event, rule))
-                else:
-                    plan.waiting.append((event, due))
-            else:
-                plan.deferred.append(event)
-        return plan
+def decisions(content: str, events: list[Event], duties: dict[str, str],
+              owners: dict[str, str], default: str) -> dict[str, tuple[str, str | None]]:
+    try:
+        rows = json.loads(content)
+    except (ValueError, TypeError):
+        rows = {}
+    if not isinstance(rows, dict):
+        rows = {}
+    result = {}
+    for event in events:
+        row = rows.get(event.id)
+        action = row.get("action") if isinstance(row, dict) else None
+        duty = row.get("duty") if isinstance(row, dict) else None
+        owner = row.get("owner") if isinstance(row, dict) else None
+        if action == "no_change":
+            result[event.id] = ("no_change", None)
+        elif action == "other" and isinstance(owner, str) and owner in owners:
+            result[event.id] = ("other", owner)
+        elif action in ("run", "batch") and isinstance(duty, str) and duty in duties:
+            result[event.id] = (action, duty)
+        else:
+            result[event.id] = ("review", default)
+    return result

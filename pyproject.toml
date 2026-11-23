@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steward"
-version = "0.4.0"
-description = "A small persistent owner agent for one domain, with a durable inbox, a wake gate, folded memory, journaled writes and signed outcomes."
+version = "0.5.0"
+description = "Fresh duty runs with a durable inbox, journaled writes, and signed outcomes."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-keywords = ["llm", "agents", "persistent-agent", "openai"]
+keywords = ["llm", "agents", "issue-triage", "openai"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
