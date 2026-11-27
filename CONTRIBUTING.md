@@ -1,24 +1,23 @@
 # Contributing
 
-This repository is small on purpose. A reader must understand it in one afternoon. Keep it so.
+Keep the package small enough to read in an afternoon.
 
 ## Installation and tests
 
-```bash
+```sh
 uv sync
-uv run pytest
+uv run pytest -q
+uv run steward demo /tmp/steward-demo
+uv build
 ```
 
-The tests use local fixtures and a scripted model.
+The test suite and demo run offline with scripted models and local fixtures.
 
 ## Rules for a change
 
-- A new mechanism comes with a test that fails without it. Add a control beside each failure case.
-- A failed read, call or search must stay a failure. Never turn it into an empty result.
-- A numeric limit in `steward.toml` needs its kind and source under `[limits]`. The loader refuses it otherwise.
-- Do not add a delete tool. Correct a write with a further write.
-- Tool docstrings, error messages and the preamble and duty files are read by a model. Write them in short,
-  active sentences without semicolons.
-- No new runtime dependency without an issue first. The core has none. `openai` is an optional extra.
-- Comments explain why. The reader knows Python.
-- Commit subjects are short, capitalized and in the imperative.
+- Cover each new mechanism with a test. Include a control for each failure case.
+- Keep failed reads and calls visible to the caller.
+- Append to the history and tree logs. Correct a message with a new message.
+- Keep the runtime on the standard library.
+- Use short, active sentences for model instructions and tool feedback.
+- Use a short, capitalized imperative commit subject.

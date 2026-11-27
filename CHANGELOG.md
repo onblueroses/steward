@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-11-27
+
+### Added
+
+- Long-lived role chats with a verbatim log, binary memory tree, byte ruler, and zoom tool.
+- Saved, batched history views and a stable prompt that refreshes on an idle rules change.
+- An addressed bus bridge, authenticated tracker feed, and receipt-based alarm cursor.
+- An offline demo with three scripted roles.
+
+### Removed
+
+- The fresh duty runner, router, gate, and their tracker example.
+- The optional runtime model SDK. Applications supply their own model adapters.
+
 ## [0.5.0] - 2026-11-23
 
 ### Added

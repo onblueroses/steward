@@ -1,115 +1,60 @@
-# steward
+# Steward
 
-[![CI](https://github.com/onblueroses/steward/actions/workflows/ci.yml/badge.svg)](https://github.com/onblueroses/steward/actions/workflows/ci.yml)
-[![License](https://img.shields.io/github/license/onblueroses/steward)](LICENSE)
+Steward gives each role a long-lived conversation with its own memory. An operations
+chat can ask a partner chat for a handoff while a tracker chat keeps a record of
+changes. Each role picks up the same conversation after a restart.
 
-A steward keeps one domain in order. It settles routine events in code and asks a model for judgment when a duty needs it. Each duty starts a fresh run.
+Every message is kept verbatim in an append-only log. A separate model builds a
+binary tree of summaries, with a target of 512 UTF-8 bytes per node. Each turn gets
+a bounded view with more detail for recent messages. The `zoom` tool opens a
+summary into its children and reaches the original message. The memory design comes
+from [Victor Taelin's UniiChat gist](https://gist.github.com/VictorTaelin/91837951a5ce5b38f341ec1ba1df6449).
 
-The example steward works in an issue tracker made of local files. It labels issues, detects duplicates and answers workers on their issues. It reports work outside its duties to the responsible owner. Run the example offline with a scripted model.
+## Offline demo
 
-## The loop
+Requires Python 3.11–3.14. The package uses the standard library at runtime.
+Pass a new or empty directory to the demo.
+
+```sh
+uv run steward demo /tmp/steward-demo
+```
 
 ```text
- tracker events      operator answers      due waits      open writes
-       |                    |                  |               |
-       +--------------------+------------------+---------------+
-                                |
-                                v
-                   durable inbox + family locks
-                                |
-                                v
-                             router
-           +--------------------+------------------------+
-           |                    |                        |
-     program settles      known duty              one gate call
-           |                    |                 /            \
-           |                    |           no change     duty / batch /
-           |                    |                |         other owner
-           |                    +----------------|---------------+
-           |                                     |               |
-           |                                     |               v
-           |                                     |         fresh duty run <-> tool results
-           |                                     |          |          |
-           |                                     |      wait / note    |
-           |                                     |                     v
-           |                                     |        write checks + journal
-           |                                     |                     |
-           +-------------------------------------+---------------------+
-                                                 |
-                                                 v
-                                     signed outcome, then ack
+Roles: ops, tracker, partner
+Ruler refused 65 bytes. The next submission fit.
+Saved view: 0+4, 4+1, 5+1, 6+1, 7+1
+Zoom 0+4 to 0+1: Checked the queue. The next review follows the handoff. Keep the original notes.
+Bus round trip: Handoff confirmed.
+Idle rules reload: yes
+Alarms: 1 accepted, 1 marked for review
+Tracker: 1 work message, 0 turns
 ```
 
-A pass processes one snapshot of pending events. A duty starts with its instructions and the facts for the current issue. It can call tools and use their results in the same run. The run succeeds when it settles every offered event without a tool failure. An event that arrives during a family run can enter the next pass.
+The first view line covers four messages. The four later lines each cover one.
+The demo uses smaller byte marks to show a full compaction batch in a short run.
 
-## Why fresh runs
+## How a role works
 
-Fresh runs read decisions and current work from durable records. The due list starts a run when a wait reaches its check time. The offline example shows both mechanisms.
+- A model gets a fixed system prompt for the lifetime of its runtime. The history
+  view comes next, then the current date, device and incoming messages. When the
+  rule hash changes, the refresher replaces an idle runtime. A busy turn
+  finishes first. A change to the startup memory alone leaves the runtime in place.
+- A bus bridge passes an addressed batch to the chat and waits for the turn to
+  finish before it listens again. The chat answers through its own send tool.
+- The tracker webhook checks the signature and age, writes the event to disk,
+  then forwards it with a bearer credential. The tracker chat records one
+  `work` message per event. Wake rules let routine changes stay in memory.
+  The alarm feed advances its cursor after the bus accepts the batch.
+- Chats do their own work and report what they did and how to undo it. They ask
+  the operator first before spending money, sending messages as the operator to
+  other people, or destroying something with no backup.
 
-## Mechanisms and lessons
+See [implementation details](docs/details.md) for model and transport interfaces,
+saved state, and retry behavior.
 
-| Mechanism | Where | Lesson |
-|---|---|---|
-| Durable inbox and signed outcomes | `inbox.py`, `signing.py` | Save the event before acting. Save its signed outcome before acknowledgment. |
-| Router and family locks | `router.py`, `steward.py` | Keep related work together. Queue arrivals while a family is active. |
-| Gate | `gate.py`, `rehearse.py` | Measure missed changes on a replay. Overall accuracy can hide those misses. |
-| Fresh runs | `example/PREAMBLE.md`, `example/duties/` | Give each duty the current facts it needs. |
-| Wait ledger and due list | `tables.py` | Record a dependency and a time to check it. |
-| Owner index and ticket note | `tables.py` | Keep ownership and current decisions where the next run can read them. |
-| Write checks and undo | `tools.py`, `journal.py` | Do not edit an author's text. Check proposed changes and record writes in the journal. |
-| Operator questions | `questions.py` | Store a decision with options. Deliver the answer to the duty that asked. |
-| Duty labels | `models.py`, `record.py` | Record calls and provider usage by duty. |
-| Rehearsal and liveness | `rehearse.py`, `liveness.py` | Check behavior on a recording. Check liveness outside the runner. |
+## Earlier designs
 
-## Try the example
+- The resident agent was replaced because one owner loop left coordination between roles implicit.
+- Fresh duty runs were replaced because each duty had to recover context that a role chat could carry forward.
 
-Install Python 3.11 or newer and uv. Run these commands from a source checkout. The demo and tests use no service credentials.
-
-```bash
-uv sync
-uv run steward demo demo
-uv run pytest
-```
-
-The demo ran as follows.
-
-```text
-$ steward init demo    # init
-steward created in demo. Next: steward --root demo run
-
-$ steward --root demo run    # first pass
-gate calls: 1, duty runs: 8, events settled: 9
-  e-cc70b1d6bd23 [handled] No change.
-  e-1d3d033a6620 [handled] Issue 1: labelled bug and asked for steps.
-  e-6160eb32dd67 [handled] Issue 2: labelled enhancement.
-  e-132a0f6702f2 [handled] Issue 3: reported to the infrastructure owner.
-  e-f5d359417464 [handled] Issue 4: asked the operator.
-  e-d828aed3e8bb [handled] Issue 5: labelled docs.
-  e-b91d67794aa1 [handled] Reviewed the event. No change.
-  e-853decccbc5e [handled] Issue 5: answered the worker.
-  e-9fcd651822be [handled] Issue 6: duplicate of 5.
-
-$ steward --root demo questions    # questions
-q-1 [open] May a reply go out as the operator? options ['keep-internal', 'approve-draft'] (recommended keep-internal)
-    Issue 4 asks for a reply in the operator's name.
-
-$ steward --root demo answer q-1 keep-internal    # answer q-1
-answer stored. Event e-a263385051bd opens the waiting duty on the next pass.
-
-$ steward --root demo run    # second pass
-gate calls: 0, duty runs: 2, events settled: 2
-  e-a263385051bd [handled] Issue 4: recorded the operator's decision on q-1.
-  e-39fd7faacfee [handled] Issue 1: checked the wait. Reproduction steps are still missing.
-
-$ steward --root demo verify    # verify outcomes
-11 signed rows, all valid
-1 signed rows, all valid
-
-$ steward --root demo status    # status
-pending events: 0
-active waits: 0
-open questions: 0
-journaled writes: 8, outcomes: 11
-```
-
-A supervisor can start `steward run` when the tracker delivers events or at the time that `steward next-due` reports. Run `steward liveness` outside that supervisor. See the configuration, dry-run commands and file formats in [Details](docs/details.md).
+Both designs are in the Git history.

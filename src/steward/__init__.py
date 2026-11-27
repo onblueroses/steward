@@ -1,6 +1,6 @@
-"""steward: fresh duty runs for one domain."""
+"""Durable role chats with a zoomable history."""
 
-from .steward import PassReport, Steward
+from .chat import Chat, Incoming
+from .memory import Memory
 
-__all__ = ["Steward", "PassReport"]
-__version__ = "0.5.0"
+__all__ = ["Chat", "Incoming", "Memory"]

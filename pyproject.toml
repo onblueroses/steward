@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "steward"
-version = "0.5.0"
-description = "Fresh duty runs with a durable inbox, journaled writes, and signed outcomes."
+version = "1.0.0"
+description = "Long-lived role chats with an append-only log and zoomable memory."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
-keywords = ["llm", "agents", "issue-triage", "openai"]
+keywords = ["llm", "agents", "memory", "tools"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
@@ -21,9 +21,6 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = []
-
-[project.optional-dependencies]
-openai = ["openai>=1.0.0"]
 
 [project.scripts]
 steward = "steward.cli:main"
@@ -41,4 +38,3 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["live: contract tests against a real service; skipped without credentials"]
