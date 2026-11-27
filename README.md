@@ -54,7 +54,7 @@ saved state, and retry behavior.
 
 ## Earlier designs
 
-- The resident agent was replaced because one owner loop left coordination between roles implicit.
-- Fresh duty runs were replaced because each duty had to recover context that a role chat could carry forward.
+- The resident agent was replaced by fresh duty runs because keeping its memory resident cost too much for the work it did.
+- Fresh duty runs were replaced because their gates, approvals and review steps grew into more process than the work needed. A few chats that talk over a bus and ask in chat do the same work more simply.
 
 Both designs are in the Git history.
